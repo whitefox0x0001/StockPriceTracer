@@ -1,0 +1,98 @@
+name: stock-tracer
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: stock-tracer-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-stock_tracer}
+      MYSQL_USER: ${MYSQL_USER:-stock_tracer}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      TZ: Asia/Taipei
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+08:00
+    ports:
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+    networks: [stock-tracer-net]
+
+  db-init:
+    build: .
+    container_name: stock-tracer-db-init
+    command: ["python", "-m", "app.database.init_db"]
+    env_file: .env
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${MYSQL_DATABASE:-stock_tracer}
+      DB_USER: ${MYSQL_USER:-stock_tracer}
+      DB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      TZ: Asia/Taipei
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+    networks: [stock-tracer-net]
+
+  app:
+    build: .
+    container_name: stock-tracer-app
+    restart: unless-stopped
+    command: ["streamlit", "run", "app/main.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
+    env_file: .env
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${MYSQL_DATABASE:-stock_tracer}
+      DB_USER: ${MYSQL_USER:-stock_tracer}
+      DB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      TZ: Asia/Taipei
+    ports:
+      - "127.0.0.1:${APP_PORT:-8501}:8501"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    networks: [stock-tracer-net]
+
+  scheduler:
+    build: .
+    container_name: stock-tracer-scheduler
+    restart: unless-stopped
+    command: ["python", "-m", "app.scheduler"]
+    env_file: .env
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${MYSQL_DATABASE:-stock_tracer}
+      DB_USER: ${MYSQL_USER:-stock_tracer}
+      DB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      TZ: Asia/Taipei
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    networks: [stock-tracer-net]
+
+volumes:
+  mysql_data:
+
+networks:
+  stock-tracer-net:
+    driver: bridge
