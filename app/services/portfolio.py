@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Iterable
 
 ZERO = Decimal("0")
+LOT_SIZE = Decimal("1000")  # 整張 = 1,000 股
 
 
 def D(value):
@@ -17,8 +18,9 @@ def calculate_costs(transactions: Iterable[object]):
     """Calculate FIFO and moving-average inventory from transaction objects.
 
     Each object must expose transaction_type, quantity, unit_price, fee, tax,
-    trade_date and transaction_id. Buy fees are capitalized; sell fees and tax
-    reduce net proceeds.
+    trade_date and transaction_id. A BUY may also carry ``total_cost`` (the full
+    amount paid including fees); when present it is used as-is, otherwise buy
+    cost is quantity x price + fee. Sell fees and tax reduce net proceeds.
     """
     ordered = sorted(
         transactions,
@@ -49,7 +51,11 @@ def calculate_costs(transactions: Iterable[object]):
             raise ValueError("成交價格必須大於 0。")
 
         if kind == "BUY":
-            buy_total = gross + fee
+            # 新資料：使用者輸入的整筆總成本（已含手續費及其他買進費用）；舊資料：股數 × 單價 + 手續費。
+            declared_total = getattr(tx, "total_cost", None)
+            if declared_total is not None and D(declared_total) <= ZERO:
+                raise ValueError("買入總成本必須大於 0。")
+            buy_total = D(declared_total) if declared_total is not None else gross + fee
             fifo_lots.append([qty, buy_total])
             fifo_qty += qty
             fifo_cost += buy_total
@@ -59,7 +65,7 @@ def calculate_costs(transactions: Iterable[object]):
         elif kind == "SELL":
             if qty > fifo_qty or qty > avg_qty:
                 raise ValueError(
-                    f"{tx.trade_date} 賣出 {qty} 股，但當時庫存只有 {fifo_qty} 股。"
+                    f"{tx.trade_date} 賣出 {qty:,.0f} 股，但當時庫存只有 {fifo_qty:,.0f} 股。"
                 )
 
             net_proceeds = gross - fee - tax

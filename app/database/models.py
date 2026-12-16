@@ -129,5 +129,9 @@ class PortfolioTransaction(Base):
     fee: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=0)
     tax: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=0)
     note: Mapped[str | None] = mapped_column(Text)
+    # 買進時的整筆總成本（含手續費及其他買進費用）。NULL 代表舊資料：成本 = 股數 × 單價 + 手續費。
+    total_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    # LOT = 整張（1,000 股為 1 張）；ODD = 零股。僅用於顯示與輸入習慣，成本一律以「股」計算。
+    trade_unit: Mapped[str] = mapped_column(String(10), nullable=False, default="ODD", server_default="ODD")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())

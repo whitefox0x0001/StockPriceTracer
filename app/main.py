@@ -1,6 +1,6 @@
 from datetime import date, datetime, timedelta
-import pandas as pd
 import decimal
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy import and_, func, or_, select
@@ -9,6 +9,9 @@ from app.database.models import User, Watchlist, WatchlistItem, StockFinancial, 
 from app.services.security import hash_password, verify_password
 from app.data.financials import fetch_quarterly_eps
 from app.services.portfolio import calculate_costs
+from app.services.portfolio_analysis import (
+    METHOD_LABELS, allocation, contributors, format_quantity, pnl_totals, summarize_positions,
+)
 
 from app.database.connection import engine
 from app.database.models import Stock, StockPrice, DataUpdateLog
@@ -284,9 +287,90 @@ def render_watchlist_page():
     st.caption("均價以 MySQL 每日收盤價算術平均計算；月／季為最新交易日所在期間迄今，10 日均價採最近 10 個交易日，資料不足 10 筆時不計算；YTD 為當年度迄今，近 12 個月以最新交易日往前 365 日計算。價差＝最新收盤價－均價；漲跌幅＝價差／均價。高於均價標示紅色，低於均價標示綠色。")
 
 
+PROFIT_COLOR = "#d62728"  # 台股慣例：紅＝賺
+LOSS_COLOR = "#2ca02c"    # 台股慣例：綠＝賠
+LOT_SHARES = 1000
+
+
+def _dec(value) -> decimal.Decimal:
+    return decimal.Decimal(str(value))
+
+
+def _signed_colors(values):
+    return [PROFIT_COLOR if v >= 0 else LOSS_COLOR for v in values]
+
+
+def _unit_and_shares(key_prefix: str, default_unit: str, default_shares: int):
+    """整張／零股切換 + 股數輸入。回傳 (trade_unit, 股數)。"""
+    unit_label = st.radio(
+        "交易單位", ["整張（1 張 = 1,000 股）", "零股"],
+        index=0 if default_unit == "LOT" else 1,
+        horizontal=True, key=f"{key_prefix}_unit",
+    )
+    if unit_label.startswith("整張"):
+        default_lots = max(1, default_shares // LOT_SHARES) if default_shares else 1
+        lots = st.number_input("張數", min_value=1, value=default_lots, step=1, key=f"{key_prefix}_lots")
+        shares = int(lots) * LOT_SHARES
+        st.caption(f"= {shares:,} 股")
+        return "LOT", shares
+    # 零股通常 1–999 股；舊資料若已超過 999 股，編輯時放寬上限避免無法開啟。
+    upper = max(999, default_shares)
+    shares = st.number_input(
+        "零股股數", min_value=1, max_value=upper,
+        value=min(max(default_shares, 1), upper) if default_shares else 1,
+        step=1, key=f"{key_prefix}_odd",
+    )
+    return "ODD", int(shares)
+
+
+def _buy_cost_inputs(key_prefix: str, shares: int, default_total: float):
+    total = st.number_input(
+        "買入總成本（整筆，含手續費及其他買進費用）",
+        min_value=0.0, value=float(default_total), step=100.0, format="%.2f",
+        key=f"{key_prefix}_total",
+    )
+    if total > 0 and shares > 0:
+        st.metric("每股成本（自動換算）", f"{_dec(total) / shares:,.4f}")
+    else:
+        st.caption("輸入總成本後，系統會自動換算每股成本。")
+    return _dec(total)
+
+
+def _sell_inputs(key_prefix: str, shares: int, default_price: float, default_fee: float, default_tax: float):
+    c1, c2, c3 = st.columns(3)
+    price = c1.number_input("成交單價", min_value=0.0001, value=max(float(default_price), 0.0001),
+                            step=0.1, format="%.4f", key=f"{key_prefix}_price")
+    fee = c2.number_input("手續費", min_value=0.0, value=float(default_fee), step=1.0, key=f"{key_prefix}_fee")
+    tax = c3.number_input("交易稅", min_value=0.0, value=float(default_tax), step=1.0, key=f"{key_prefix}_tax")
+    net = _dec(price) * shares - _dec(fee) - _dec(tax)
+    st.metric("賣出淨收入（成交金額 − 手續費 − 交易稅）", f"{net:,.2f}")
+    return _dec(price), _dec(fee), _dec(tax)
+
+
+def _effective_unit(tx) -> str:
+    """舊資料沒有 trade_unit（預設 ODD）：整千股的舊紀錄視為整張顯示。"""
+    qty = int(tx.quantity)
+    if tx.trade_unit == "LOT" or (qty >= LOT_SHARES and qty % LOT_SHARES == 0):
+        return "LOT"
+    return "ODD"
+
+
+def _ledger_history(session, stock_id: int):
+    return list(session.scalars(
+        select(PortfolioTransaction).where(
+            PortfolioTransaction.user_id == current_user_id,
+            PortfolioTransaction.stock_id == stock_id,
+        ).order_by(PortfolioTransaction.trade_date, PortfolioTransaction.transaction_id)
+    ))
+
+
 def render_portfolio_page():
     st.subheader("我的庫存")
-    st.caption("支援台灣上市／上櫃股票及 ETF。成本同時計算 FIFO 與移動加權平均法；所有交易依日期及建立順序重播。")
+    st.caption("支援台灣上市／上櫃股票及 ETF。買入以「整筆總成本」輸入，每股成本由系統換算；"
+               "成本同時支援 FIFO 與移動加權平均，所有交易依日期及建立順序重播。")
+
+    if st.session_state.get("pf_flash"):
+        st.success(st.session_state.pop("pf_flash"))
 
     with Session(engine) as session:
         instruments = list(session.scalars(
@@ -303,175 +387,321 @@ def render_portfolio_page():
         f"{item.symbol} — {item.name or '未設定名稱'} ({'上市' if item.market == 'TWSE' else '上櫃'}{' ETF' if item.asset_type == 'ETF' else ''})": item.stock_id
         for item in instruments
     }
-    st.markdown("### 新增買賣紀錄")
-    with st.form("portfolio_add_transaction", clear_on_submit=True):
-        selected_instrument = st.selectbox("股票／ETF", list(instrument_map))
-        tx_col1, tx_col2, tx_col3 = st.columns(3)
-        with tx_col1:
-            tx_type_label = st.selectbox("交易類型", ["買進", "賣出"])
-            tx_date = st.date_input("交易日期", value=date.today())
-        with tx_col2:
-            tx_quantity = st.number_input("成交股數", min_value=1, value=1000, step=1)
-            tx_price = st.number_input("成交單價", min_value=0.0001, value=1.0, step=0.1, format="%.4f")
-        with tx_col3:
-            tx_fee = st.number_input("手續費", min_value=0.0, value=0.0, step=1.0)
-            tx_tax = st.number_input("交易稅（買進通常為 0）", min_value=0.0, value=0.0, step=1.0)
-        tx_note = st.text_input("備註（選填）")
-        add_tx = st.form_submit_button("新增交易", type="primary")
 
-    if add_tx:
-        try:
-            with Session(engine) as session:
-                tx = PortfolioTransaction(
-                    user_id=current_user_id,
-                    stock_id=instrument_map[selected_instrument],
-                    transaction_type="BUY" if tx_type_label == "買進" else "SELL",
-                    trade_date=tx_date,
-                    quantity=tx_quantity,
-                    unit_price=tx_price,
-                    fee=tx_fee,
-                    tax=tx_tax,
-                    note=tx_note.strip() or None,
-                )
-                session.add(tx)
-                session.flush()
-                history = list(session.scalars(
-                    select(PortfolioTransaction).where(
-                        PortfolioTransaction.user_id == current_user_id,
-                        PortfolioTransaction.stock_id == tx.stock_id,
-                    ).order_by(PortfolioTransaction.trade_date, PortfolioTransaction.transaction_id)
-                ))
-                calculate_costs(history)  # Reject an oversell or malformed ledger before commit.
-                session.commit()
-            st.success("交易紀錄已新增，兩種成本已重新計算。")
-            st.rerun()
-        except ValueError as exc:
-            st.error(str(exc))
-        except Exception as exc:
-            st.error(f"新增交易失敗：{exc}")
+    method = st.radio(
+        "成本計算方式（影響下方持股、配置、損益與貢獻分析）",
+        list(METHOD_LABELS), format_func=METHOD_LABELS.get, horizontal=True, key="pf_method",
+    )
 
+    # ---- 載入交易、商品資訊與最新收盤價 ----
     with Session(engine) as session:
         transactions = list(session.scalars(
             select(PortfolioTransaction).where(
                 PortfolioTransaction.user_id == current_user_id
             ).order_by(PortfolioTransaction.trade_date.desc(), PortfolioTransaction.transaction_id.desc())
         ))
-    st.divider()
-    st.markdown("### 持股總覽")
-    by_stock = {}
-    for tx in transactions:
-        by_stock.setdefault(tx.stock_id, []).append(tx)
+        by_stock = {}
+        for tx in transactions:
+            by_stock.setdefault(tx.stock_id, []).append(tx)
+        stock_info, latest_price, latest_date = {}, {}, {}
+        for stock_id in by_stock:
+            instrument = session.get(Stock, stock_id)
+            stock_info[stock_id] = {
+                "symbol": instrument.symbol if instrument else str(stock_id),
+                "name": instrument.name if instrument else "",
+            }
+            row = session.execute(
+                select(StockPrice.close_price, StockPrice.trade_date).where(
+                    StockPrice.stock_id == stock_id, StockPrice.close_price.is_not(None),
+                ).order_by(StockPrice.trade_date.desc()).limit(1)
+            ).first()
+            latest_price[stock_id] = _dec(row[0]) if row else None
+            latest_date[stock_id] = row[1] if row else None
 
-    holding_rows = []
+    ledger = {}
     for stock_id, history_desc in by_stock.items():
         history = sorted(history_desc, key=lambda x: (x.trade_date, x.transaction_id))
         try:
-            costs = calculate_costs(history)
+            calculate_costs(history)
         except ValueError as exc:
-            st.error(f"{stock_id} 的交易紀錄有問題：{exc}")
+            st.error(f"{stock_info[stock_id]['symbol']} 的交易紀錄有問題：{exc}")
             continue
-        fifo = costs["fifo"]
-        moving = costs["moving_average"]
-        if fifo["quantity"] <= 0:
-            continue
-        with Session(engine) as session:
-            instrument = session.get(Stock, stock_id)
-            latest_price = session.scalar(
-                select(StockPrice.close_price).where(
-                    StockPrice.stock_id == stock_id,
-                    StockPrice.close_price.is_not(None),
-                ).order_by(StockPrice.trade_date.desc()).limit(1)
-            )
-            latest_date = session.scalar(
-                select(StockPrice.trade_date).where(
-                    StockPrice.stock_id == stock_id,
-                    StockPrice.close_price.is_not(None),
-                ).order_by(StockPrice.trade_date.desc()).limit(1)
-            )
-        quote = decimal.Decimal(str(latest_price)) if latest_price is not None else None
-        fifo_unrealized = (quote * fifo["quantity"] - fifo["total_cost"]) if quote is not None else None
-        avg_unrealized = (quote * moving["quantity"] - moving["total_cost"]) if quote is not None else None
-        holding_rows.append({
-            "股票代號": instrument.symbol if instrument else str(stock_id),
-            "名稱": instrument.name if instrument else "",
-            "市場": "上市" if instrument and instrument.market == "TWSE" else "上櫃",
-            "股數": float(fifo["quantity"]),
-            "最新收盤價": float(quote) if quote is not None else None,
-            "行情日期": latest_date,
-            "FIFO 平均成本": float(fifo["average_cost"]),
-            "FIFO 未實現損益": float(fifo_unrealized) if fifo_unrealized is not None else None,
-            "FIFO 已實現損益": float(fifo["realized_profit"]),
-            "移動平均成本": float(moving["average_cost"]),
-            "移動平均未實現損益": float(avg_unrealized) if avg_unrealized is not None else None,
-            "移動平均已實現損益": float(moving["realized_profit"]),
-        })
-    if holding_rows:
-        st.dataframe(pd.DataFrame(holding_rows), use_container_width=True, hide_index=True)
-        st.caption("未實現損益以資料庫最新收盤價估算；若沒有行情則留白。尚未扣除未來賣出時可能產生的費用與稅。")
-    else:
-        st.info("目前沒有未平倉庫存。新增買進紀錄後會顯示於此。")
+        ledger[stock_id] = (stock_info[stock_id], history)
 
-    st.divider()
-    st.markdown("### 交易紀錄管理")
-    if not transactions:
-        st.info("尚無交易紀錄。")
-        return
-    tx_labels = {
-        f"#{tx.transaction_id}｜{tx.trade_date}｜{tx.transaction_type}｜商品 ID {tx.stock_id}｜{tx.quantity} 股 @ {tx.unit_price}": tx.transaction_id
-        for tx in transactions
-    }
-    selected_tx_label = st.selectbox("選擇要修改或刪除的交易", list(tx_labels))
-    selected_tx_id = tx_labels[selected_tx_label]
-    with Session(engine) as session:
-        selected_tx = session.scalar(select(PortfolioTransaction).where(
-            PortfolioTransaction.transaction_id == selected_tx_id,
-            PortfolioTransaction.user_id == current_user_id,
-        ))
-        if selected_tx:
-            with st.form("portfolio_edit_transaction"):
-                edit_type = st.selectbox("交易類型", ["BUY", "SELL"], index=0 if selected_tx.transaction_type == "BUY" else 1)
-                edit_date = st.date_input("交易日期", value=selected_tx.trade_date)
-                edit_qty = st.number_input("成交股數", min_value=1, value=int(selected_tx.quantity), step=1)
-                edit_price = st.number_input("成交單價", min_value=0.0001, value=float(selected_tx.unit_price), step=0.1, format="%.4f")
-                edit_fee = st.number_input("手續費", min_value=0.0, value=float(selected_tx.fee), step=1.0)
-                edit_tax = st.number_input("交易稅", min_value=0.0, value=float(selected_tx.tax), step=1.0)
-                edit_note = st.text_input("備註", value=selected_tx.note or "")
-                save_tx = st.form_submit_button("儲存交易修改")
-            if save_tx:
-                try:
-                    selected_tx.transaction_type = edit_type
-                    selected_tx.trade_date = edit_date
-                    selected_tx.quantity = edit_qty
-                    selected_tx.unit_price = edit_price
-                    selected_tx.fee = edit_fee
-                    selected_tx.tax = edit_tax
-                    selected_tx.note = edit_note.strip() or None
-                    history = list(session.scalars(select(PortfolioTransaction).where(
-                        PortfolioTransaction.user_id == current_user_id,
-                        PortfolioTransaction.stock_id == selected_tx.stock_id,
-                    ).order_by(PortfolioTransaction.trade_date, PortfolioTransaction.transaction_id)))
-                    calculate_costs(history)
+    rows = summarize_positions(ledger, latest_price, method)
+    rows_fifo = {r["stock_id"]: r for r in summarize_positions(ledger, latest_price, "fifo")}
+    rows_avg = {r["stock_id"]: r for r in summarize_positions(ledger, latest_price, "moving_average")}
+
+    tab_add, tab_hold, tab_alloc, tab_pnl, tab_contrib, tab_manage = st.tabs(
+        ["新增交易", "持股總覽", "庫存配置", "損益分析", "獲利／虧損貢獻", "交易紀錄管理"]
+    )
+
+    # ---------------- 新增交易 ----------------
+    with tab_add:
+        n = st.session_state.setdefault("pf_form_n", 0)
+        prefix = f"pf_add_{n}"
+        selected_instrument = st.selectbox("股票／ETF", list(instrument_map), key=f"{prefix}_stock")
+        c1, c2 = st.columns(2)
+        with c1:
+            tx_type_label = st.radio("交易類型", ["買進", "賣出"], horizontal=True, key=f"{prefix}_type")
+            tx_date = st.date_input("交易日期", value=date.today(), key=f"{prefix}_date")
+        with c2:
+            trade_unit, shares = _unit_and_shares(prefix, "LOT", LOT_SHARES)
+        is_buy = tx_type_label == "買進"
+        if is_buy:
+            total_cost = _buy_cost_inputs(prefix, shares, 0.0)
+        else:
+            sell_price, sell_fee, sell_tax = _sell_inputs(prefix, shares, 1.0, 0.0, 0.0)
+        tx_note = st.text_input("備註（選填）", key=f"{prefix}_note")
+
+        if st.button("新增交易", type="primary", key=f"{prefix}_submit"):
+            try:
+                if is_buy and total_cost <= 0:
+                    raise ValueError("買入總成本必須大於 0。")
+                with Session(engine) as session:
+                    stock_id = instrument_map[selected_instrument]
+                    if is_buy:
+                        record = PortfolioTransaction(
+                            user_id=current_user_id, stock_id=stock_id, transaction_type="BUY",
+                            trade_date=tx_date, quantity=shares, trade_unit=trade_unit,
+                            total_cost=total_cost.quantize(decimal.Decimal("0.0001")),
+                            unit_price=(total_cost / shares).quantize(decimal.Decimal("0.000001")),
+                            fee=0, tax=0, note=tx_note.strip() or None,
+                        )
+                    else:
+                        record = PortfolioTransaction(
+                            user_id=current_user_id, stock_id=stock_id, transaction_type="SELL",
+                            trade_date=tx_date, quantity=shares, trade_unit=trade_unit,
+                            total_cost=None, unit_price=sell_price, fee=sell_fee, tax=sell_tax,
+                            note=tx_note.strip() or None,
+                        )
+                    session.add(record)
+                    session.flush()
+                    calculate_costs(_ledger_history(session, stock_id))  # 超賣或資料異常時，commit 前拒絕
                     session.commit()
-                    st.success("交易已更新，兩種成本已重新計算。")
+                st.session_state["pf_form_n"] = n + 1
+                st.session_state["pf_flash"] = "交易紀錄已新增，兩種成本已重新計算。"
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                st.error(f"新增交易失敗：{exc}")
+
+    # ---------------- 持股總覽 ----------------
+    with tab_hold:
+        open_ids = [sid for sid, r in rows_fifo.items() if r["quantity"] > 0]
+        if not open_ids:
+            st.info("目前沒有未平倉庫存。新增買進紀錄後會顯示於此。")
+        else:
+            table = []
+            for sid in open_ids:
+                f, a = rows_fifo[sid], rows_avg[sid]
+                table.append({
+                    "股票代號": f["symbol"], "名稱": f["name"],
+                    "持股": format_quantity(f["quantity"]), "股數": float(f["quantity"]),
+                    "最新收盤價": float(f["price"]) if f["price"] is not None else None,
+                    "行情日期": latest_date.get(sid),
+                    "FIFO 每股成本": float(f["average_cost"]), "FIFO 總成本": float(f["total_cost"]),
+                    "FIFO 未實現損益": float(f["unrealized"]) if f["unrealized"] is not None else None,
+                    "移動平均每股成本": float(a["average_cost"]), "移動平均總成本": float(a["total_cost"]),
+                    "移動平均未實現損益": float(a["unrealized"]) if a["unrealized"] is not None else None,
+                })
+            st.dataframe(
+                pd.DataFrame(table), use_container_width=True, hide_index=True,
+                column_config={
+                    "股數": st.column_config.NumberColumn(format="%d"),
+                    "最新收盤價": st.column_config.NumberColumn(format="%.2f"),
+                    "FIFO 每股成本": st.column_config.NumberColumn(format="%.4f"),
+                    "移動平均每股成本": st.column_config.NumberColumn(format="%.4f"),
+                    "FIFO 總成本": st.column_config.NumberColumn(format="%.0f"),
+                    "移動平均總成本": st.column_config.NumberColumn(format="%.0f"),
+                    "FIFO 未實現損益": st.column_config.NumberColumn(format="%.0f"),
+                    "移動平均未實現損益": st.column_config.NumberColumn(format="%.0f"),
+                },
+            )
+            st.caption("未實現損益以資料庫最新收盤價估算；若沒有行情則留白。尚未扣除未來賣出時可能產生的手續費與交易稅。")
+
+    # ---------------- 庫存配置（圓餅圖） ----------------
+    with tab_alloc:
+        basis_label = st.radio("配置依據", ["市值（最新收盤價 × 股數）", "成本"], horizontal=True, key="pf_alloc_basis")
+        basis = "market_value" if basis_label.startswith("市值") else "total_cost"
+        slices = allocation(rows, basis)
+        if not slices:
+            st.info("目前沒有可配置的庫存。" if basis == "total_cost" else "目前沒有可用市值的庫存（需有最新收盤價）。")
+        else:
+            fig = go.Figure(go.Pie(
+                labels=[s["label"] for s in slices], values=[float(s["value"]) for s in slices],
+                hole=0.4, textinfo="label+percent", sort=False,
+            ))
+            fig.update_layout(margin=dict(t=20, b=20, l=20, r=20), legend_title_text="標的")
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(pd.DataFrame([
+                {"標的": s["label"], "金額": float(s["value"]), "占比": float(s["share"])} for s in slices
+            ]), hide_index=True, use_container_width=True, column_config={
+                "金額": st.column_config.NumberColumn(format="%.0f"),
+                "占比": st.column_config.NumberColumn(format="percent"),
+            })
+        if basis == "market_value":
+            missing = [r["symbol"] for r in rows if r["quantity"] > 0 and r["market_value"] is None]
+            if missing:
+                st.warning(f"以下持股沒有行情，未列入市值配置：{'、'.join(missing)}")
+
+    # ---------------- 損益分析（已實現／未實現分開） ----------------
+    with tab_pnl:
+        totals = pnl_totals(rows)
+        m1, m2, m3 = st.columns(3)
+        m1.metric("已實現損益", f"{totals['realized']:,.0f}", help="賣出時已落袋：賣出淨收入 − 配對成本（含已完全出清的標的）")
+        m2.metric("未實現損益", f"{totals['unrealized']:,.0f}", help="持股以最新收盤價估算的帳面損益")
+        m3.metric("合計", f"{totals['total']:,.0f}")
+        if totals["missing_price"]:
+            st.warning(f"以下標的有庫存但沒有行情，未實現損益未計入：{'、'.join(totals['missing_price'])}")
+        if rows:
+            st.dataframe(pd.DataFrame([{
+                "股票代號": r["symbol"], "名稱": r["name"],
+                "持股": format_quantity(r["quantity"]) if r["quantity"] > 0 else "已出清",
+                "已實現損益": float(r["realized"]),
+                "未實現損益": float(r["unrealized"]) if r["unrealized"] is not None else None,
+                "合計": float(r["total_pnl"]),
+            } for r in rows]), hide_index=True, use_container_width=True, column_config={
+                "已實現損益": st.column_config.NumberColumn(format="%.0f"),
+                "未實現損益": st.column_config.NumberColumn(format="%.0f"),
+                "合計": st.column_config.NumberColumn(format="%.0f"),
+            })
+            labels = [f"{r['symbol']} {r['name']}".strip() for r in rows]
+            fig = go.Figure()
+            fig.add_bar(name="已實現", x=labels, y=[float(r["realized"]) for r in rows], marker_color="#1f77b4")
+            fig.add_bar(name="未實現", x=labels,
+                        y=[float(r["unrealized"]) if r["unrealized"] is not None else 0 for r in rows],
+                        marker_color="#ff7f0e")
+            fig.update_layout(barmode="group", margin=dict(t=20, b=20), yaxis_title="損益")
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("尚無交易紀錄。")
+        st.caption("已實現損益 = 賣出淨收入（扣除手續費及交易稅）− 依所選成本法配對的成本；"
+                   "未實現損益 = 最新收盤價 × 持股 − 剩餘持股成本。兩者分開呈現，不互相抵銷後才顯示。")
+
+    # ---------------- 獲利／虧損貢獻 ----------------
+    with tab_contrib:
+        st.caption("以各標的「已實現 + 未實現」合計損益排序。占比 = 該標的損益 ÷ 全部獲利（或全部虧損）標的的損益總和。")
+        for kind, title, color in (("profit", "最大獲利貢獻標的", PROFIT_COLOR), ("loss", "最大虧損貢獻標的", LOSS_COLOR)):
+            st.markdown(f"#### {title}")
+            ranked = contributors(rows, kind)
+            if not ranked:
+                st.info("目前沒有獲利標的。" if kind == "profit" else "目前沒有虧損標的。")
+                continue
+            top = ranked[0]
+            k1, k2, k3 = st.columns(3)
+            k1.metric("標的", f"{top['symbol']} {top['name']}".strip())
+            k2.metric("合計損益", f"{top['total_pnl']:,.0f}")
+            k3.metric("占比", f"{top['share'] * 100:.1f}%")
+            fig = go.Figure(go.Bar(
+                x=[float(r["total_pnl"]) for r in ranked],
+                y=[f"{r['symbol']} {r['name']}".strip() for r in ranked],
+                orientation="h", marker_color=color,
+            ))
+            fig.update_layout(margin=dict(t=10, b=10), yaxis=dict(autorange="reversed"), height=max(180, 60 * len(ranked)))
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(pd.DataFrame([{
+                "排名": i, "股票代號": r["symbol"], "名稱": r["name"],
+                "已實現": float(r["realized"]),
+                "未實現": float(r["unrealized"]) if r["unrealized"] is not None else None,
+                "合計損益": float(r["total_pnl"]), "占比": float(r["share"]),
+            } for i, r in enumerate(ranked, 1)]), hide_index=True, use_container_width=True, column_config={
+                "已實現": st.column_config.NumberColumn(format="%.0f"),
+                "未實現": st.column_config.NumberColumn(format="%.0f"),
+                "合計損益": st.column_config.NumberColumn(format="%.0f"),
+                "占比": st.column_config.NumberColumn(format="percent"),
+            })
+
+    # ---------------- 交易紀錄管理 ----------------
+    with tab_manage:
+        if not transactions:
+            st.info("尚無交易紀錄。")
+            return
+        symbol_of = {sid: info["symbol"] for sid, info in stock_info.items()}
+        st.dataframe(pd.DataFrame([{
+            "編號": tx.transaction_id, "日期": tx.trade_date,
+            "代號": symbol_of.get(tx.stock_id, str(tx.stock_id)),
+            "類型": "買進" if tx.transaction_type == "BUY" else "賣出",
+            "單位": "整張" if _effective_unit(tx) == "LOT" else "零股",
+            "股數": int(tx.quantity),
+            "買入總成本": float(tx.total_cost if tx.total_cost is not None else tx.quantity * tx.unit_price + tx.fee)
+            if tx.transaction_type == "BUY" else None,
+            "每股成本／成交價": float((tx.total_cost / tx.quantity) if (tx.transaction_type == "BUY" and tx.total_cost is not None) else tx.unit_price),
+            "手續費": float(tx.fee), "交易稅": float(tx.tax), "備註": tx.note or "",
+        } for tx in transactions]), hide_index=True, use_container_width=True, column_config={
+            "買入總成本": st.column_config.NumberColumn(format="%.2f"),
+            "每股成本／成交價": st.column_config.NumberColumn(format="%.4f"),
+        })
+
+        tx_labels = {
+            f"#{tx.transaction_id}｜{tx.trade_date}｜{'買進' if tx.transaction_type == 'BUY' else '賣出'}｜"
+            f"{symbol_of.get(tx.stock_id, tx.stock_id)}｜{format_quantity(tx.quantity)}": tx.transaction_id
+            for tx in transactions
+        }
+        selected_tx_id = tx_labels[st.selectbox("選擇要修改或刪除的交易", list(tx_labels))]
+        with Session(engine) as session:
+            selected_tx = session.scalar(select(PortfolioTransaction).where(
+                PortfolioTransaction.transaction_id == selected_tx_id,
+                PortfolioTransaction.user_id == current_user_id,
+            ))
+            if not selected_tx:
+                return
+            ek = f"pf_edit_{selected_tx.transaction_id}"
+            qty_now = int(selected_tx.quantity)
+            default_unit = _effective_unit(selected_tx)
+            edit_is_buy_default = selected_tx.transaction_type == "BUY"
+            edit_type = st.radio("交易類型", ["買進", "賣出"], index=0 if edit_is_buy_default else 1,
+                                 horizontal=True, key=f"{ek}_type")
+            edit_date = st.date_input("交易日期", value=selected_tx.trade_date, key=f"{ek}_date")
+            edit_unit, edit_shares = _unit_and_shares(ek, default_unit, qty_now)
+            if edit_type == "買進":
+                default_total = float(selected_tx.total_cost) if selected_tx.total_cost is not None else float(
+                    selected_tx.quantity * selected_tx.unit_price + selected_tx.fee)
+                edit_total = _buy_cost_inputs(ek, edit_shares, default_total)
+            else:
+                edit_price, edit_fee, edit_tax = _sell_inputs(
+                    ek, edit_shares, float(selected_tx.unit_price), float(selected_tx.fee), float(selected_tx.tax))
+            edit_note = st.text_input("備註", value=selected_tx.note or "", key=f"{ek}_note")
+
+            if st.button("儲存交易修改", key=f"{ek}_save"):
+                try:
+                    if edit_type == "買進":
+                        if edit_total <= 0:
+                            raise ValueError("買入總成本必須大於 0。")
+                        selected_tx.transaction_type = "BUY"
+                        selected_tx.total_cost = edit_total.quantize(decimal.Decimal("0.0001"))
+                        selected_tx.unit_price = (edit_total / edit_shares).quantize(decimal.Decimal("0.000001"))
+                        selected_tx.fee, selected_tx.tax = 0, 0
+                    else:
+                        selected_tx.transaction_type = "SELL"
+                        selected_tx.total_cost = None
+                        selected_tx.unit_price, selected_tx.fee, selected_tx.tax = edit_price, edit_fee, edit_tax
+                    selected_tx.trade_date = edit_date
+                    selected_tx.quantity = edit_shares
+                    selected_tx.trade_unit = edit_unit
+                    selected_tx.note = edit_note.strip() or None
+                    session.flush()
+                    calculate_costs(_ledger_history(session, selected_tx.stock_id))
+                    session.commit()
+                    st.session_state["pf_flash"] = "交易已更新，兩種成本已重新計算。"
                     st.rerun()
                 except ValueError as exc:
                     session.rollback()
                     st.error(str(exc))
-            if st.button("刪除這筆交易", type="secondary"):
+            if st.button("刪除這筆交易", type="secondary", key=f"{ek}_delete"):
                 try:
+                    stock_id_deleted = selected_tx.stock_id
                     session.delete(selected_tx)
                     session.flush()
-                    history = list(session.scalars(select(PortfolioTransaction).where(
-                        PortfolioTransaction.user_id == current_user_id,
-                        PortfolioTransaction.stock_id == selected_tx.stock_id,
-                    ).order_by(PortfolioTransaction.trade_date, PortfolioTransaction.transaction_id)))
-                    calculate_costs(history)
+                    calculate_costs(_ledger_history(session, stock_id_deleted))
                     session.commit()
-                    st.success("交易已刪除，成本已重新計算。")
+                    st.session_state["pf_flash"] = "交易已刪除，成本已重新計算。"
                     st.rerun()
                 except ValueError as exc:
                     session.rollback()
                     st.error(f"無法刪除此交易：{exc}")
+
 
 if page == "我的觀察清單":
     render_watchlist_page()
